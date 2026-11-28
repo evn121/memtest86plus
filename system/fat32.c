@@ -551,10 +551,10 @@ fail:
     return false;
 }
 
-// Check a directory entry against the MT86P_XX.TXT pattern and mark used slots.
+// Check a directory entry against the MT86P_XX.TXT/.CSV pattern and mark used slots.
 static void check_dir_entry(const uint8_t *entry, bool *used)
 {
-    if (memcmp(entry, "MT86P_", 6) == 0 && memcmp(entry + 8, "TXT", 3) == 0) {
+    if (memcmp(entry, "MT86P_", 6) == 0 && (memcmp(entry + 8, "TXT", 3) == 0 || memcmp(entry + 8, "CSV", 3) == 0)) {
         int tens = entry[6] - '0';
         int ones = entry[7] - '0';
         if (tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9) {

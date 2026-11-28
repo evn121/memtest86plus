@@ -16,6 +16,71 @@
 #include "test.h"
 
 /**
+ * The maximum number of individual address/data errors kept in error_events.
+ */
+#define ERROR_EVENT_MAX     4096
+
+typedef struct {
+    uintptr_t           page;
+    uintptr_t           offset;
+} page_offs_t;
+
+/**
+ * The error summary statistics shown on screen in summary mode.
+ */
+typedef struct {
+    page_offs_t         min_addr;
+    page_offs_t         max_addr;
+    testword_t          bad_bits;
+    int                 min_bits;
+    int                 max_bits;
+    uint64_t            total_bits;
+    uintptr_t           run_length;
+    uintptr_t           max_run;
+    uintptr_t           last_addr;
+    testword_t          last_xor;
+    uint64_t            bit_errors[TESTWORD_WIDTH];
+} error_info_t;
+
+/**
+ * One recorded address or data error.
+ */
+typedef struct {
+    uint64_t            addr;       // physical byte address
+    testword_t          expected;
+    testword_t          actual;
+    int                 pass;
+    uint16_t            cpu;
+    uint8_t             test;
+    uint8_t             type;       // index into error_type_name
+} error_event_t;
+
+/**
+ * The error summary statistics for the current run.
+ */
+extern error_info_t error_info;
+
+/**
+ * The first ERROR_EVENT_MAX address and data errors of the current run.
+ */
+extern error_event_t error_events[ERROR_EVENT_MAX];
+
+/**
+ * The number of valid entries in error_events.
+ */
+extern int error_event_count;
+
+/**
+ * The number of address and data errors not recorded because error_events was full.
+ */
+extern uint64_t error_events_dropped;
+
+/**
+ * The error type names, as used in the serial log ("addr", "data", ...).
+ */
+extern const char * const error_type_name[];
+
+/**
  * The number of errors recorded during the current run.
  */
 extern uint64_t error_count;

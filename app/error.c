@@ -48,35 +48,23 @@ typedef enum { ADDR_ERROR,
                NEW_MODE
 } error_type_t;
 
-typedef struct {
-    uintptr_t           page;
-    uintptr_t           offset;
-} page_offs_t;
-
-typedef struct {
-    page_offs_t         min_addr;
-    page_offs_t         max_addr;
-    testword_t          bad_bits;
-    int                 min_bits;
-    int                 max_bits;
-    uint64_t            total_bits;
-    uintptr_t           run_length;
-    uintptr_t           max_run;
-    uintptr_t           last_addr;
-    testword_t          last_xor;
-} error_info_t;
-
 //------------------------------------------------------------------------------
 // Private Variables
 //------------------------------------------------------------------------------
 
 static error_mode_t     last_error_mode = ERROR_MODE_NONE;
 
-static error_info_t     error_info;
-
 //------------------------------------------------------------------------------
 // Public Variables
 //------------------------------------------------------------------------------
+
+error_info_t            error_info;
+
+error_event_t           error_events[ERROR_EVENT_MAX];
+int                     error_event_count    = 0;
+uint64_t                error_events_dropped = 0;
+
+const char * const      error_type_name[] = { "addr", "data", "parity", "uecc", "ecc" };
 
 uint64_t                error_count      = 0;
 uint64_t                error_count_cecc = 0;
@@ -114,6 +102,7 @@ static bool update_error_info(testword_t page, testword_t offset, uintptr_t addr
     for (int i = 0; i < TESTWORD_WIDTH; i++) {
         if ((xor >> i) & 1) {
             bits++;
+            error_info.bit_errors[i]++;
         }
     }
     if (bits > 0 && error_count < ERROR_LIMIT) {
@@ -204,8 +193,21 @@ static void common_err(error_type_t type, uintptr_t addr, testword_t good, testw
                 test_list[test_num].errors++;
             }
         }
-        static const char * const log_type[] = { "addr", "data", "parity", "uecc", "ecc" };
-        serial_log_error(log_type[type], page, offset, good, bad);
+        if (type == ADDR_ERROR || type == DATA_ERROR) {
+            if (error_event_count < ERROR_EVENT_MAX) {
+                error_event_t *event = &error_events[error_event_count++];
+                event->addr     = (uint64_t)page << PAGE_SHIFT | offset;
+                event->expected = good;
+                event->actual   = bad;
+                event->pass     = pass_num;
+                event->cpu      = smp_my_cpu_num();
+                event->test     = test_num;
+                event->type     = type;
+            } else {
+                error_events_dropped++;
+            }
+        }
+        serial_log_error(error_type_name[type], page, offset, good, bad);
     }
 
     switch (error_mode) {
@@ -349,6 +351,12 @@ void error_init(void)
     error_info.max_run          = 0;
     error_info.last_addr        = 0;
     error_info.last_xor         = 0;
+    for (int i = 0; i < TESTWORD_WIDTH; i++) {
+        error_info.bit_errors[i] = 0;
+    }
+
+    error_event_count    = 0;
+    error_events_dropped = 0;
 
     error_count = 0;
 }

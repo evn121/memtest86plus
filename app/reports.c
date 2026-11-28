@@ -6,6 +6,7 @@
 #include "heap.h"
 #include "hwctrl.h"
 #include "memctrl.h"
+#include "memsize.h"
 #include "pmem.h"
 #include "rtc.h"
 #include "serial.h"
@@ -34,7 +35,12 @@
 // Constants
 //------------------------------------------------------------------------------
 
-#define RESULTS_BUF_SIZE    8192
+#define RESULTS_BUF_SIZE    16384
+
+// Longest events CSV line: run_id 8, pass 10, test 3, cpu 3, address 18,
+// expected/actual/xor 3 x 18, error_type 4, word_bits 2, 9 commas, CRLF = 113.
+#define EVENTS_LINE_MAX     120
+#define EVENTS_BUF_SIZE     (128 + ERROR_EVENT_MAX * EVENTS_LINE_MAX)
 
 #define POP_R       3
 #define POP_C       21
@@ -183,7 +189,7 @@ static int test_desc_text(int n, const char **text)
     return len;
 }
 
-static int format_results(char *buf, int bufsize)
+static int format_results(char *buf, int bufsize, const char *events_name)
 {
     buf_end = buf + bufsize - 1;
     char *pos = buf;
@@ -336,7 +342,59 @@ static int format_results(char *buf, int bufsize)
                          el_hours, el_mins, el_secs);
     }
 
+    // Error summary, as shown on screen in summary mode.
+    pos = buf_printf(pos, "\r\n");
+    if (error_count > 0) {
+        int mask_bits = 0;
+        for (int i = 0; i < TESTWORD_WIDTH; i++) {
+            if (error_info.bad_bits >> i & 1) {
+                mask_bits++;
+            }
+        }
+        pos = buf_printf(pos, "Lowest Error Address: 0x%x%03x\r\n",
+                         (uintptr_t)error_info.min_addr.page, (uintptr_t)error_info.min_addr.offset);
+        pos = buf_printf(pos, "Highest Error Address: 0x%x%03x\r\n",
+                         (uintptr_t)error_info.max_addr.page, (uintptr_t)error_info.max_addr.offset);
+        pos = buf_printf(pos, "Bits in Error Mask: 0x%0" TESTWORD_DIGITS_STR "x\r\n", (uintptr_t)error_info.bad_bits);
+        pos = buf_printf(pos, "Bits in Error: Total %i Min %i Max %i Avg %i\r\n",
+                         mask_bits, error_info.min_bits, error_info.max_bits,
+                         (int)(error_info.total_bits / error_count));
+        pos = buf_printf(pos, "Max Contiguous Errors: %u\r\n", (uintptr_t)error_info.max_run);
+        pos = buf_printf(pos, "Per-Bit Error Counts:\r\n");
+        for (int i = 0; i < TESTWORD_WIDTH; i++) {
+            if (error_info.bit_errors[i] > 0) {
+                pos = buf_printf(pos, "  Bit %02i: %u\r\n", i, (uintptr_t)error_info.bit_errors[i]);
+            }
+        }
+    }
+    pos = buf_printf(pos, "Error Events Recorded: %i (limit %i)\r\n", error_event_count, ERROR_EVENT_MAX);
+    pos = buf_printf(pos, "Error Events Dropped: %u\r\n", (uintptr_t)error_events_dropped);
+    pos = buf_printf(pos, "Error Events File: %s\r\n", events_name);
+
     // Null-terminate.
+    if (pos >= buf_end) pos = buf_end;
+    *pos = '\0';
+
+    return (int)(pos - buf);
+}
+
+// One CSV line per recorded error; run_id ties the lines to the matching report.
+static int format_events(char *buf, int bufsize, const char *run_id)
+{
+    buf_end = buf + bufsize - 1;
+    char *pos = buf;
+
+    pos = buf_printf(pos, "run_id,pass,test,cpu,address,expected,actual,xor,error_type,word_bits\r\n");
+    for (int i = 0; i < error_event_count; i++) {
+        const error_event_t *event = &error_events[i];
+        pos = buf_printf(pos, "%s,%i,%i,%i,0x%x%03x,0x%0" TESTWORD_DIGITS_STR "x,0x%0" TESTWORD_DIGITS_STR "x,0x%0" TESTWORD_DIGITS_STR "x,%s,%i\r\n",
+                         run_id, event->pass, event->test, event->cpu,
+                         (uintptr_t)(event->addr >> PAGE_SHIFT), (uintptr_t)(event->addr & (PAGE_SIZE - 1)),
+                         (uintptr_t)event->expected, (uintptr_t)event->actual,
+                         (uintptr_t)(event->expected ^ event->actual),
+                         error_type_name[event->type], TESTWORD_WIDTH);
+    }
+
     if (pos >= buf_end) pos = buf_end;
     *pos = '\0';
 
@@ -407,6 +465,14 @@ void save_results_to_usb(void)
 {
     bool reenumerated = false;
 
+#ifdef DRAMDIAG_INJECT_ERRORS
+    // Test-only: overfill the event table so the report and CSV paths can be checked without faulty RAM.
+    static testword_t inject_buf[64];
+    for (int i = 0; i < ERROR_EVENT_MAX + 5; i++) {
+        data_error(&inject_buf[i % 64], 0, (testword_t)1 << (i % TESTWORD_WIDTH), false);
+    }
+#endif
+
     // The drive may have been plugged in after boot - scan for it now. This must be
     // done before the heap mark below is recorded, so that anything allocated for a
     // newly found drive is not freed when the save completes.
@@ -476,10 +542,7 @@ void save_results_to_usb(void)
         goto cleanup;
     }
 
-    char *results_buf = (char *)res_buf_addr;
-    int results_len = format_results(results_buf, RESULTS_BUF_SIZE);
-
-    // Build display filename with dot: "MT86P_NN.TXT"
+    // Build display filenames with dot: "MT86P_NN.TXT" and "MT86P_NN.CSV".
     char display_name[16];
     memcpy(display_name, filename, 8);
     display_name[8] = '.';
@@ -488,9 +551,36 @@ void save_results_to_usb(void)
     display_name[11] = 'T';
     display_name[12] = '\0';
 
+    char events_display_name[16];
+    memcpy(events_display_name, display_name, 9);
+    memcpy(events_display_name + 9, "CSV", 4);
+
+    char events_filename[12];
+    memcpy(events_filename, filename, 8);
+    memcpy(events_filename + 8, "CSV", 4);
+
+    char run_id[9];
+    memcpy(run_id, filename, 8);
+    run_id[8] = '\0';
+
+    char *results_buf = (char *)res_buf_addr;
+    int results_len = format_results(results_buf, RESULTS_BUF_SIZE, events_display_name);
+
     printf(POP_R+14, POP_LI, "Writing %s...        ", display_name);
 
     if (!fat32_write_file(&fs, filename, results_buf, results_len)) {
+        prints(POP_R+14, POP_LI, "Write failed!               ");
+        usleep(2000 * MILLISEC);
+        goto cleanup;
+    }
+
+    // Static, as the low-memory heap is too small for a full table.
+    static char events_buf[EVENTS_BUF_SIZE];
+    int events_len = format_events(events_buf, EVENTS_BUF_SIZE, run_id);
+
+    printf(POP_R+14, POP_LI, "Writing %s...        ", events_display_name);
+
+    if (!fat32_write_file(&fs, events_filename, events_buf, events_len)) {
         prints(POP_R+14, POP_LI, "Write failed!               ");
         usleep(2000 * MILLISEC);
         goto cleanup;
