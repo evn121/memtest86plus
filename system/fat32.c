@@ -551,10 +551,10 @@ fail:
     return false;
 }
 
-// Check a directory entry against the MT86P_XX.TXT/.CSV pattern and mark used slots.
-static void check_dir_entry(const uint8_t *entry, bool *used)
+static void mark_report_slot(const uint8_t *entry, bool *used)
 {
-    if (memcmp(entry, "MT86P_", 6) == 0 && (memcmp(entry + 8, "TXT", 3) == 0 || memcmp(entry + 8, "CSV", 3) == 0)) {
+    if (memcmp(entry, "MT86P_", 6) == 0 &&
+        (memcmp(entry + 8, "TXT", 3) == 0 || memcmp(entry + 8, "CSV", 3) == 0 || memcmp(entry + 8, "PGS", 3) == 0)) {
         int tens = entry[6] - '0';
         int ones = entry[7] - '0';
         if (tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9) {
@@ -568,7 +568,6 @@ static void check_dir_entry(const uint8_t *entry, bool *used)
 
 bool fat32_next_filename(fat32_fs_t *fs, char *name_out)
 {
-    // Scan root directory for existing MT86P_XX.TXT files.
     bool used[100];
     memset(used, 0, sizeof(used));
 
@@ -581,7 +580,7 @@ bool fat32_next_filename(fat32_fs_t *fs, char *name_out)
                 uint8_t *entry = fs->sector_buf + off;
                 if (entry[0] == 0x00) goto scan_done;
                 if (entry[0] == 0xE5) continue;
-                check_dir_entry(entry, used);
+                mark_report_slot(entry, used);
             }
         }
     } else {
@@ -597,7 +596,7 @@ bool fat32_next_filename(fat32_fs_t *fs, char *name_out)
                     uint8_t *entry = fs->sector_buf + off;
                     if (entry[0] == 0x00) goto scan_done;
                     if (entry[0] == 0xE5) continue;
-                    check_dir_entry(entry, used);
+                    mark_report_slot(entry, used);
                 }
             }
             cluster = fat_read_entry(fs, cluster);

@@ -15,6 +15,8 @@
 
 #include "smp.h"
 
+#include "pmem.h"
+#include "smbios.h"
 #include "vmem.h"
 
 #include "badram.h"
@@ -24,6 +26,8 @@
 
 #include "tests.h"
 #include "serial.h"
+#include "spd.h"
+#include "string.h"
 #include "memctrl.h"
 #include "error.h"
 #include "reports.h"
@@ -35,6 +39,9 @@
 #ifndef USB_WORKAROUND
 #define USB_WORKAROUND 1
 #endif
+
+#define SIGNATURE_LIMIT 64
+#define DISTRIBUTED_PAGE_MIN 64
 
 //------------------------------------------------------------------------------
 // Types
@@ -48,11 +55,26 @@ typedef enum { ADDR_ERROR,
                NEW_MODE
 } error_type_t;
 
+typedef struct {
+    uint64_t address;
+    testword_t mask;
+    bool expected_one;
+    uint64_t hits;
+    int first_test;
+    int first_pass;
+    bool repeated_across_tests_or_passes;
+} error_signature_t;
+
 //------------------------------------------------------------------------------
 // Private Variables
 //------------------------------------------------------------------------------
 
 static error_mode_t     last_error_mode = ERROR_MODE_NONE;
+static testword_t       direct_error_bits;
+static uint64_t         direct_error_hits;
+static error_signature_t direct_signatures[SIGNATURE_LIMIT];
+static int              direct_signature_count;
+static bool             signature_limit_reached;
 
 //------------------------------------------------------------------------------
 // Public Variables
@@ -63,6 +85,10 @@ error_info_t            error_info;
 error_event_t           error_events[ERROR_EVENT_MAX];
 int                     error_event_count    = 0;
 uint64_t                error_events_dropped = 0;
+
+error_page_t            error_pages[ERROR_PAGE_SLOTS];
+int                     error_page_count;
+uintptr_t               error_page_hits_dropped;
 
 const char * const      error_type_name[] = { "addr", "data", "parity", "uecc", "ecc" };
 
@@ -141,6 +167,62 @@ static bool update_error_info(testword_t page, testword_t offset, uintptr_t addr
     return update_stats;
 }
 
+static void record_error_page(uintptr_t pfn)
+{
+    unsigned int slot = (pfn ^ (pfn >> 13)) & (ERROR_PAGE_SLOTS - 1);
+    while (error_pages[slot].hits && error_pages[slot].pfn != pfn) {
+        slot = (slot + 1) & (ERROR_PAGE_SLOTS - 1);
+    }
+
+    error_page_t *entry = &error_pages[slot];
+    if (!entry->hits) {
+        if (error_page_count == ERROR_PAGE_MAX) {
+            error_page_hits_dropped++;
+            return;
+        }
+        entry->pfn = pfn;
+        entry->first_pass = pass_num;
+        error_page_count++;
+    }
+    if (entry->hits < UINTPTR_MAX) {
+        entry->hits++;
+    } else {
+        error_page_hits_dropped++;
+    }
+    entry->last_pass = pass_num;
+    entry->test_mask |= UINT32_C(1) << test_num;
+    if (pass_num < 64) {
+        entry->pass_mask |= UINT64_C(1) << pass_num;
+    }
+}
+
+static void record_direct_signature(uint64_t address, testword_t mask, testword_t expected)
+{
+    direct_error_bits |= mask;
+    direct_error_hits++;
+    if (mask & (mask - 1)) {
+        return;
+    }
+
+    const bool expected_one = (expected & mask) != 0;
+    for (int i = 0; i < direct_signature_count; i++) {
+        error_signature_t *entry = &direct_signatures[i];
+        if (entry->address == address && entry->mask == mask && entry->expected_one == expected_one) {
+            entry->hits++;
+            entry->repeated_across_tests_or_passes |= entry->first_test != test_num || entry->first_pass != pass_num;
+            return;
+        }
+    }
+    if (direct_signature_count == SIGNATURE_LIMIT) {
+        signature_limit_reached = true;
+        return;
+    }
+    direct_signatures[direct_signature_count++] = (error_signature_t){
+        .address = address, .mask = mask, .expected_one = expected_one,
+        .hits = 1, .first_test = test_num, .first_pass = pass_num
+    };
+}
+
 static void common_err(error_type_t type, uintptr_t addr, testword_t good, testword_t bad, bool use_for_badram)
 {
     spin_lock(error_mutex);
@@ -166,6 +248,12 @@ static void common_err(error_type_t type, uintptr_t addr, testword_t good, testw
         break;
       case DATA_ERROR:
         new_stats = update_error_info(page, offset, addr, xor);
+        if (use_for_badram && xor) {
+            record_error_page(page);
+            if (TESTWORD_WIDTH == 64) {
+                record_direct_signature(((uint64_t)page << PAGE_SHIFT) | offset, xor, good);
+            }
+        }
         break;
       case NEW_MODE:
         new_stats = (error_count > 0);
@@ -260,6 +348,11 @@ static void common_err(error_type_t type, uintptr_t addr, testword_t good, testw
             }
 
             display_error_count();
+        }
+        if (new_header || (type == DATA_ERROR && use_for_badram)) {
+            char label[ERROR_CHIP_LABEL_SIZE];
+            display_pinned_message(5, 1, "Likely affected chips: %-40s", error_chip_candidates(label));
+            display_pinned_message(6, 1, "Fault pattern: %-46s", error_fault_pattern());
         }
         break;
 
@@ -357,8 +450,95 @@ void error_init(void)
 
     error_event_count    = 0;
     error_events_dropped = 0;
+    memset(error_pages, 0, sizeof(error_pages));
+    error_page_count = 0;
+    error_page_hits_dropped = 0;
+    direct_error_bits = 0;
+    direct_error_hits = 0;
+    direct_signature_count = 0;
+    signature_limit_reached = false;
 
     error_count = 0;
+}
+
+static const char *diagnostic_topology_error(void)
+{
+    const spd_info *module = NULL;
+    for (int i = 0; i < MAX_SPD_SLOT; i++) {
+        if (spd_slot_cache[i].isValid) {
+            if (module) {
+                return "multiple DIMMs detected";
+            }
+            module = &spd_slot_cache[i];
+        }
+    }
+    if (!module || !module->is_ddr4_1rx8_udimm || !enable_spd_crc || module->hasBadCRC) {
+        return "DDR4 1Rx8 UDIMM required";
+    }
+    if (dmi_num_memory_devices != 1 ||
+        !num_pm_pages || num_pm_pages > (uint64_t)module->module_size << (20 - PAGE_SHIFT)) {
+        return "single DIMM not confirmed";
+    }
+    return NULL;
+}
+
+const char *error_chip_candidates(char label[ERROR_CHIP_LABEL_SIZE])
+{
+    if (TESTWORD_WIDTH != 64) {
+        return "requires 64-bit build";
+    }
+    if (!direct_error_bits) {
+        return "no direct data errors";
+    }
+    const char *reason = diagnostic_topology_error();
+    if (reason) {
+        return reason;
+    }
+
+    // Package labels follow the conventional DDR4 1Rx8 layout.
+    char *end = label;
+    for (int byte = 0; byte < TESTWORD_WIDTH / 8; byte++) {
+        if ((direct_error_bits >> (8 * byte)) & 0xFF) {
+            if (end != label) {
+                *end++ = ',';
+            }
+            *end++ = 'P';
+            *end++ = '1' + byte;
+        }
+    }
+    *end = '\0';
+    return label;
+}
+
+const char *error_fault_pattern(void)
+{
+    if (TESTWORD_WIDTH != 64 || !direct_error_hits) {
+        return "no direct data errors";
+    }
+    const char *reason = diagnostic_topology_error();
+    if (reason) {
+        return reason;
+    }
+    int lanes = 0;
+    for (int byte = 0; byte < TESTWORD_WIDTH / 8; byte++) {
+        lanes += ((direct_error_bits >> (8 * byte)) & 0xFF) != 0;
+    }
+    if (lanes > 1) {
+        return "errors on multiple byte lanes";
+    }
+    for (int i = 0; i < direct_signature_count; i++) {
+        const error_signature_t *entry = &direct_signatures[i];
+        if (entry->hits > direct_error_hits / 2 && entry->repeated_across_tests_or_passes) {
+            return "fixed address/bit; array fault possible";
+        }
+    }
+    if (signature_limit_reached) {
+        return "incomplete pattern capture";
+    }
+    if (error_page_count >= DISTRIBUTED_PAGE_MIN) {
+        return "spread across pages; check DQ/DQS and power";
+    }
+    return "no distinct pattern";
 }
 
 void addr_error(testword_t *addr1, testword_t *addr2, testword_t good, testword_t bad)

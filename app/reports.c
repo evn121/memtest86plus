@@ -189,7 +189,7 @@ static int test_desc_text(int n, const char **text)
     return len;
 }
 
-static int format_results(char *buf, int bufsize, const char *events_name)
+static int format_results(char *buf, int bufsize, const char *events_name, const char *pages_name)
 {
     buf_end = buf + bufsize - 1;
     char *pos = buf;
@@ -370,6 +370,24 @@ static int format_results(char *buf, int bufsize, const char *events_name)
     pos = buf_printf(pos, "Error Events Recorded: %i (limit %i)\r\n", error_event_count, ERROR_EVENT_MAX);
     pos = buf_printf(pos, "Error Events Dropped: %u\r\n", (uintptr_t)error_events_dropped);
     pos = buf_printf(pos, "Error Events File: %s\r\n", events_name);
+    pos = buf_printf(pos, "Bad Pages Recorded: %i (limit %i)\r\n", error_page_count, ERROR_PAGE_MAX);
+    pos = buf_printf(pos, "Bad Page Hits Dropped: %u\r\n", error_page_hits_dropped);
+    pos = buf_printf(pos, "Bad Pages File: %s\r\n", pages_name);
+    int recurring_pages = 0;
+    for (int i = 0; i < ERROR_PAGE_SLOTS; i++) {
+        const error_page_t *entry = &error_pages[i];
+        if (entry->hits && (entry->first_pass != entry->last_pass ||
+                           (entry->test_mask & (entry->test_mask - 1)))) {
+            recurring_pages++;
+        }
+    }
+    pos = buf_printf(pos, "Windows blacklist candidates: %i observed 4 KiB pages; %i across tests or passes\r\n",
+                     error_page_count, recurring_pages);
+    char chip_label[ERROR_CHIP_LABEL_SIZE];
+    const char *chips = error_chip_candidates(chip_label);
+    pos = buf_printf(pos, "Likely affected chips: %s%s\r\n", chips,
+                     chips == chip_label ? " (layout assumed)" : "");
+    pos = buf_printf(pos, "Fault pattern: %s\r\n", error_fault_pattern());
 
     // Null-terminate.
     if (pos >= buf_end) pos = buf_end;
@@ -398,6 +416,24 @@ static int format_events(char *buf, int bufsize, const char *run_id)
     if (pos >= buf_end) pos = buf_end;
     *pos = '\0';
 
+    return (int)(pos - buf);
+}
+
+static int format_error_pages(char *buf, int bufsize)
+{
+    buf_end = buf + bufsize - 1;
+    char *pos = buf_printf(buf, "pfn,hits,test_mask,first_pass,last_pass,pass_mask_0_63\r\n");
+    for (int i = 0; i < ERROR_PAGE_SLOTS; i++) {
+        const error_page_t *entry = &error_pages[i];
+        if (entry->hits) {
+            pos = buf_printf(pos, "0x%x,%u,0x%x,%i,%i,0x%08x%08x\r\n",
+                             entry->pfn, entry->hits, (uintptr_t)entry->test_mask,
+                             entry->first_pass, entry->last_pass,
+                             (uintptr_t)(entry->pass_mask >> 32),
+                             (uintptr_t)(uint32_t)entry->pass_mask);
+        }
+    }
+    *pos = '\0';
     return (int)(pos - buf);
 }
 
@@ -466,11 +502,24 @@ void save_results_to_usb(void)
     bool reenumerated = false;
 
 #ifdef DRAMDIAG_INJECT_ERRORS
-    // Test-only: overfill the event table so the report and CSV paths can be checked without faulty RAM.
-    static testword_t inject_buf[64];
-    for (int i = 0; i < ERROR_EVENT_MAX + 5; i++) {
-        data_error(&inject_buf[i % 64], 0, (testword_t)1 << (i % TESTWORD_WIDTH), false);
+    // Overflow the signature table before repeating a tracked failure.
+    static testword_t inject_buf[67][PAGE_SIZE / sizeof(testword_t)] __attribute__((aligned(PAGE_SIZE)));
+    spd_slot_cache[0].isValid = true;
+    spd_slot_cache[0].is_ddr4_1rx8_udimm = true;
+    spd_slot_cache[0].module_size = (num_pm_pages + 255) / 256;
+    dmi_num_memory_devices = 1;
+    error_mode = ERROR_MODE_SUMMARY;
+    int saved_test = test_num;
+    for (int i = 0; i < ERROR_EVENT_MAX; i++) {
+        test_num = 5 + (i & 1);
+        data_error(&inject_buf[i < 65 ? i : 0][0], 0, (testword_t)1 << 8, true);
     }
+    data_error(&inject_buf[65][0], 0, 1, false);
+    test_num = 5;
+    for (int i = 0; i < 4; i++) {
+        data_error(&inject_buf[66][i], 0, (testword_t)1 << 8, true);
+    }
+    test_num = saved_test;
 #endif
 
     // The drive may have been plugged in after boot - scan for it now. This must be
@@ -542,7 +591,6 @@ void save_results_to_usb(void)
         goto cleanup;
     }
 
-    // Build display filenames with dot: "MT86P_NN.TXT" and "MT86P_NN.CSV".
     char display_name[16];
     memcpy(display_name, filename, 8);
     display_name[8] = '.';
@@ -559,12 +607,20 @@ void save_results_to_usb(void)
     memcpy(events_filename, filename, 8);
     memcpy(events_filename + 8, "CSV", 4);
 
+    char pages_display_name[13];
+    memcpy(pages_display_name, display_name, 9);
+    memcpy(pages_display_name + 9, "PGS", 4);
+
+    char pages_filename[12];
+    memcpy(pages_filename, filename, 8);
+    memcpy(pages_filename + 8, "PGS", 4);
+
     char run_id[9];
     memcpy(run_id, filename, 8);
     run_id[8] = '\0';
 
     char *results_buf = (char *)res_buf_addr;
-    int results_len = format_results(results_buf, RESULTS_BUF_SIZE, events_display_name);
+    int results_len = format_results(results_buf, RESULTS_BUF_SIZE, events_display_name, pages_display_name);
 
     printf(POP_R+14, POP_LI, "Writing %s...        ", display_name);
 
@@ -575,13 +631,21 @@ void save_results_to_usb(void)
     }
 
     // Static, as the low-memory heap is too small for a full table.
-    static char events_buf[EVENTS_BUF_SIZE];
-    int events_len = format_events(events_buf, EVENTS_BUF_SIZE, run_id);
+    static char export_buf[EVENTS_BUF_SIZE];
+    int events_len = format_events(export_buf, sizeof(export_buf), run_id);
 
     printf(POP_R+14, POP_LI, "Writing %s...        ", events_display_name);
 
-    if (!fat32_write_file(&fs, events_filename, events_buf, events_len)) {
+    if (!fat32_write_file(&fs, events_filename, export_buf, events_len)) {
         prints(POP_R+14, POP_LI, "Write failed!               ");
+        usleep(2000 * MILLISEC);
+        goto cleanup;
+    }
+
+    int pages_len = format_error_pages(export_buf, sizeof(export_buf));
+    printf(POP_R+14, POP_LI, "Writing %s...        ", pages_display_name);
+    if (!fat32_write_file(&fs, pages_filename, export_buf, pages_len)) {
+        prints(POP_R+14, POP_LI, "Bad pages write failed!     ");
         usleep(2000 * MILLISEC);
         goto cleanup;
     }

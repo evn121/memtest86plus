@@ -19,6 +19,18 @@
  * The maximum number of individual address/data errors kept in error_events.
  */
 #define ERROR_EVENT_MAX     4096
+#define ERROR_PAGE_MAX      4096
+#define ERROR_PAGE_SLOTS    (2 * ERROR_PAGE_MAX)
+#define ERROR_CHIP_LABEL_SIZE sizeof("P1,P2,P3,P4,P5,P6,P7,P8")
+
+typedef struct {
+    uintptr_t           pfn;
+    uintptr_t           hits;
+    uint64_t            pass_mask;
+    uint32_t            test_mask;
+    int                 first_pass;
+    int                 last_pass;
+} error_page_t;
 
 typedef struct {
     uintptr_t           page;
@@ -75,6 +87,10 @@ extern int error_event_count;
  */
 extern uint64_t error_events_dropped;
 
+extern error_page_t error_pages[ERROR_PAGE_SLOTS];
+extern int error_page_count;
+extern uintptr_t error_page_hits_dropped;
+
 /**
  * The error type names, as used in the serial log ("addr", "data", ...).
  */
@@ -122,5 +138,8 @@ void parity_error(void);
  * Refreshes the error display after the error mode is changed.
  */
 void error_update(void);
+
+const char *error_chip_candidates(char label[ERROR_CHIP_LABEL_SIZE]);
+const char *error_fault_pattern(void);
 
 #endif // ERROR_H

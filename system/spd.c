@@ -351,6 +351,11 @@ static void parse_spd_ddr4(spd_info *spdi, uint8_t slot_idx)
 {
     set_spd_type(spdi, "DDR4");
 
+    spdi->is_ddr4_1rx8_udimm = (get_spd(slot_idx, 3) & 0x0F) == 2
+                           && !(get_spd(slot_idx, 6) & 0x80)
+                           && (get_spd(slot_idx, 12) & 0x7F) == 1
+                           && (get_spd(slot_idx, 13) & 0x1F) == 3;
+
     // Compute module size in MB with shifts
     spdi->module_size = 1U << (
                                ((get_spd(slot_idx, 4) & 0xF) + 5)   +  // Total SDRAM capacity: (256 Mbits << byte4[3:0] with an oddity for values >= 8) / 1 KB
