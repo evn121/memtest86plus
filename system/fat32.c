@@ -179,22 +179,27 @@ static uint32_t fat_alloc_cluster(fat32_fs_t *fs)
     return 0; // Disk full.
 }
 
-// Frees a cluster chain (best effort - used to undo a failed file write).
-static void fat_free_chain(fat32_fs_t *fs, uint32_t first_cluster)
+// Frees a cluster chain and returns the number released, or -1 on write failure.
+static int fat_free_chain(fat32_fs_t *fs, uint32_t first_cluster)
 {
+    int freed = 0;
     uint32_t cluster = first_cluster;
     for (uint32_t n = 0; n < fs->max_cluster && is_valid_cluster(fs, cluster); n++) {
         uint32_t next = fat_read_entry(fs, cluster);
-        if (!fat_write_entry(fs, cluster, FAT_FREE)) return;
+        if (!fat_write_entry(fs, cluster, FAT_FREE)) return -1;
+        freed++;
         cluster = next;
     }
+    return freed;
 }
 
-// Scan the root directory for a free 32-byte entry.
-// Returns the LBA and byte offset of the free entry using out parameters.
-static bool find_free_dir_entry(fat32_fs_t *fs,
-                                uint32_t *out_lba, uint32_t *out_offset)
+// Find the existing file or a free root entry, preserving the old chain until commit.
+static bool find_file_dir_entry(fat32_fs_t *fs,
+                                uint32_t *out_lba, uint32_t *out_offset,
+                                const char *name, uint32_t *old_cluster)
 {
+    uint32_t free_lba = 0, free_offset = 0;
+    *old_cluster = 0;
     // FAT12/16: fixed root directory area.
     if (fs->fat_type != 32) {
         for (uint32_t s = 0; s < fs->root_dir_sectors; s++) {
@@ -203,13 +208,20 @@ static bool find_free_dir_entry(fat32_fs_t *fs,
             for (uint32_t off = 0; off + DIR_ENTRY_SIZE <= fs->bytes_per_sector; off += DIR_ENTRY_SIZE) {
                 uint8_t first_byte = fs->sector_buf[off];
                 if (first_byte == 0x00 || first_byte == 0xE5) {
+                    if (!free_lba) {
+                        free_lba = fs->root_dir_lba + s;
+                        free_offset = off;
+                    }
+                    if (first_byte == 0x00) goto found_free;
+                } else if (memcmp(fs->sector_buf + off, name, 11) == 0 &&
+                           fs->sector_buf[off + 11] == DIR_ATTR_ARCHIVE) {
                     *out_lba = fs->root_dir_lba + s;
                     *out_offset = off;
-                    return true;
+                    goto found_existing;
                 }
             }
         }
-        return false;
+        goto found_free;
     }
 
     // FAT32: root directory is a cluster chain. Validate each link and cap the
@@ -225,9 +237,16 @@ static bool find_free_dir_entry(fat32_fs_t *fs,
             for (uint32_t off = 0; off + DIR_ENTRY_SIZE <= fs->bytes_per_sector; off += DIR_ENTRY_SIZE) {
                 uint8_t first_byte = fs->sector_buf[off];
                 if (first_byte == 0x00 || first_byte == 0xE5) {
+                    if (!free_lba) {
+                        free_lba = lba + s;
+                        free_offset = off;
+                    }
+                    if (first_byte == 0x00) goto found_free;
+                } else if (memcmp(fs->sector_buf + off, name, 11) == 0 &&
+                           fs->sector_buf[off + 11] == DIR_ATTR_ARCHIVE) {
                     *out_lba = lba + s;
                     *out_offset = off;
-                    return true;
+                    goto found_existing;
                 }
             }
         }
@@ -235,7 +254,18 @@ static bool find_free_dir_entry(fat32_fs_t *fs,
         cluster = fat_read_entry(fs, cluster);
     }
 
-    return false; // No free entry found.
+found_free:
+    if (!free_lba) return false;
+    *out_lba = free_lba;
+    *out_offset = free_offset;
+    return true;
+
+found_existing:
+    *old_cluster = (uint32_t)fs->sector_buf[*out_offset + 20] << 16 |
+                   (uint32_t)fs->sector_buf[*out_offset + 21] << 24 |
+                   (uint32_t)fs->sector_buf[*out_offset + 26] |
+                   (uint32_t)fs->sector_buf[*out_offset + 27] << 8;
+    return true;
 }
 
 //------------------------------------------------------------------------------
@@ -435,9 +465,40 @@ bool fat32_mount(fat32_fs_t *fs, usb_msd_t *msd, uint8_t *buf)
     return false;
 }
 
+static bool update_free_count(fat32_fs_t *fs, int delta)
+{
+    if (fs->fat_type != 32) return true;
+    if (!read_sector(fs, 0)) return false;
+    uint16_t info_sector, backup_sector;
+    memcpy(&info_sector, fs->sector_buf + 48, 2);
+    memcpy(&backup_sector, fs->sector_buf + 50, 2);
+    if (!info_sector || info_sector >= fs->reserved_sectors) return true;
+    for (int copy = 0; copy < 2; copy++) {
+        uint32_t lba = info_sector + (copy ? backup_sector : 0);
+        if (copy && (!backup_sector || lba >= fs->reserved_sectors)) break;
+        if (!read_sector(fs, lba)) return false;
+        uint32_t lead, signature, count;
+        memcpy(&lead, fs->sector_buf, 4);
+        memcpy(&signature, fs->sector_buf + 484, 4);
+        if (lead != 0x41615252 || signature != 0x61417272) continue;
+        memcpy(&count, fs->sector_buf + 488, 4);
+        if (count != UINT32_MAX) {
+            count += delta;
+            memcpy(fs->sector_buf + 488, &count, 4);
+        }
+        uint32_t unknown = UINT32_MAX;
+        memcpy(fs->sector_buf + 492, &unknown, 4);
+        if (!write_sector(fs, lba)) return false;
+    }
+    return true;
+}
+
 bool fat32_write_file(fat32_fs_t *fs, const char *name_8_3, const void *data, uint32_t size)
 {
     if (size == 0) return false;
+
+    uint32_t entry_lba, entry_offset, old_cluster;
+    if (!find_file_dir_entry(fs, &entry_lba, &entry_offset, name_8_3, &old_cluster)) return false;
 
     uint32_t cluster_size = fs->sectors_per_cluster * fs->bytes_per_sector;
     uint32_t num_clusters = (size + cluster_size - 1) / cluster_size;
@@ -456,7 +517,10 @@ bool fat32_write_file(fat32_fs_t *fs, const char *name_8_3, const void *data, ui
 
         // Chain to previous cluster.
         if (prev_cluster != 0) {
-            if (!fat_write_entry(fs, prev_cluster, cluster)) goto fail;
+            if (!fat_write_entry(fs, prev_cluster, cluster)) {
+                fat_free_chain(fs, cluster);
+                goto fail;
+            }
         }
         prev_cluster = cluster;
     }
@@ -490,12 +554,6 @@ bool fat32_write_file(fat32_fs_t *fs, const char *name_8_3, const void *data, ui
     // A chain shorter than expected (read error / corrupt FAT) must not be
     // reported as success with a directory entry claiming the full size.
     if (remaining != 0) goto fail;
-
-    // Create directory entry in root directory.
-    uint32_t entry_lba, entry_offset;
-    if (!find_free_dir_entry(fs, &entry_lba, &entry_offset)) {
-        goto fail;
-    }
 
     // Read the sector containing the directory entry.
     if (!read_sector(fs, entry_lba)) goto fail;
@@ -541,7 +599,10 @@ bool fat32_write_file(fat32_fs_t *fs, const char *name_8_3, const void *data, ui
     // Write back the directory sector.
     if (!write_sector(fs, entry_lba)) goto fail;
 
-    return true;
+    // The old chain stays live until the replacement directory entry is written.
+    int freed = old_cluster ? fat_free_chain(fs, old_cluster) : 0;
+    if (freed < 0) return false;
+    return update_free_count(fs, freed - (int)num_clusters);
 
 fail:
     // Release any clusters allocated for this file so they aren't leaked.
@@ -554,7 +615,7 @@ fail:
 static void mark_report_slot(const uint8_t *entry, bool *used)
 {
     if (memcmp(entry, "MT86P_", 6) == 0 &&
-        (memcmp(entry + 8, "TXT", 3) == 0 || memcmp(entry + 8, "CSV", 3) == 0 || memcmp(entry + 8, "PGS", 3) == 0)) {
+        (memcmp(entry + 8, "TXT", 3) == 0 || memcmp(entry + 8, "CSV", 3) == 0 || memcmp(entry + 8, "PGS", 3) == 0 || memcmp(entry + 8, "CEL", 3) == 0)) {
         int tens = entry[6] - '0';
         int ones = entry[7] - '0';
         if (tens >= 0 && tens <= 9 && ones >= 0 && ones <= 9) {

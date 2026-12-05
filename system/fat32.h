@@ -52,7 +52,7 @@ typedef struct {
 bool fat32_mount(fat32_fs_t *fs, usb_msd_t *msd, uint8_t *buf);
 
 /**
- * Creates a new file in the root directory and writes its contents.
+ * Creates or replaces a file in the root directory and writes its contents.
  * The filename must be in 8.3 format padded with spaces (11 bytes).
  *
  * \param fs       - the mounted filesystem context.
