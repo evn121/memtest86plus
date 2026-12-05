@@ -998,6 +998,10 @@ void config_init(void)
     pm_limit_lower = 0;
     pm_limit_upper = pm_map[pm_map_size - 1].end;
 
+#ifdef DRAMDIAG_INJECT_ERRORS
+    pm_limit_upper = 4096;
+    for (int i = 0; i < NUM_TEST_PATTERNS; i++) test_list[i].enabled = i == 4;
+#endif
     update_num_pages_to_test();
 
     cpu_mode = PAR;

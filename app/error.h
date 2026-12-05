@@ -15,6 +15,24 @@
 
 #include "test.h"
 
+#define SIGNATURE_LIMIT     64
+
+typedef struct {
+    uint64_t address;
+    testword_t mask;
+    bool expected_one;
+    uint64_t hits;
+    int first_test;
+    int first_pass;
+    int last_pass;
+    uint32_t test_mask;
+    bool repeated_across_tests_or_passes;
+} error_signature_t;
+
+extern error_signature_t direct_signatures[SIGNATURE_LIMIT];
+extern int direct_signature_count;
+extern bool signature_limit_reached;
+
 /**
  * The maximum number of individual address/data errors kept in error_events.
  */

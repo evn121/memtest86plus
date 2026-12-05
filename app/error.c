@@ -40,7 +40,6 @@
 #define USB_WORKAROUND 1
 #endif
 
-#define SIGNATURE_LIMIT 64
 #define DISTRIBUTED_PAGE_MIN 64
 
 //------------------------------------------------------------------------------
@@ -55,15 +54,7 @@ typedef enum { ADDR_ERROR,
                NEW_MODE
 } error_type_t;
 
-typedef struct {
-    uint64_t address;
-    testword_t mask;
-    bool expected_one;
-    uint64_t hits;
-    int first_test;
-    int first_pass;
-    bool repeated_across_tests_or_passes;
-} error_signature_t;
+
 
 //------------------------------------------------------------------------------
 // Private Variables
@@ -72,9 +63,9 @@ typedef struct {
 static error_mode_t     last_error_mode = ERROR_MODE_NONE;
 static testword_t       direct_error_bits;
 static uint64_t         direct_error_hits;
-static error_signature_t direct_signatures[SIGNATURE_LIMIT];
-static int              direct_signature_count;
-static bool             signature_limit_reached;
+error_signature_t direct_signatures[SIGNATURE_LIMIT];
+int                     direct_signature_count;
+bool                    signature_limit_reached;
 
 //------------------------------------------------------------------------------
 // Public Variables
@@ -209,6 +200,8 @@ static void record_direct_signature(uint64_t address, testword_t mask, testword_
         error_signature_t *entry = &direct_signatures[i];
         if (entry->address == address && entry->mask == mask && entry->expected_one == expected_one) {
             entry->hits++;
+            entry->last_pass = pass_num;
+            entry->test_mask |= UINT32_C(1) << test_num;
             entry->repeated_across_tests_or_passes |= entry->first_test != test_num || entry->first_pass != pass_num;
             return;
         }
@@ -219,7 +212,8 @@ static void record_direct_signature(uint64_t address, testword_t mask, testword_
     }
     direct_signatures[direct_signature_count++] = (error_signature_t){
         .address = address, .mask = mask, .expected_one = expected_one,
-        .hits = 1, .first_test = test_num, .first_pass = pass_num
+        .hits = 1, .first_test = test_num, .first_pass = pass_num,
+        .last_pass = pass_num, .test_mask = UINT32_C(1) << test_num
     };
 }
 
@@ -353,6 +347,15 @@ static void common_err(error_type_t type, uintptr_t addr, testword_t good, testw
             char label[ERROR_CHIP_LABEL_SIZE];
             display_pinned_message(5, 1, "Likely affected chips: %-40s", error_chip_candidates(label));
             display_pinned_message(6, 1, "Fault pattern: %-46s", error_fault_pattern());
+            int recurring = 0, lanes = 0;
+            for (int i = 0; i < direct_signature_count; i++) {
+                recurring += direct_signatures[i].repeated_across_tests_or_passes;
+            }
+            for (int i = 0; i < TESTWORD_WIDTH; i += 8) {
+                lanes += ((direct_error_bits >> i) & 0xff) != 0;
+            }
+            display_pinned_message(7, 1, "Cells: %i recurring / %i seen, lanes %i    ",
+                                   recurring, direct_signature_count, lanes);
         }
         break;
 

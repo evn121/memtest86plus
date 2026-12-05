@@ -733,6 +733,7 @@ void main(void)
                     display_start_run();
                     badram_init();
                     error_init();
+                    reports_reset();
                     serial_log_run_start();
                 }
             }
@@ -834,6 +835,9 @@ void main(void)
 
         if (!dummy_run) {
             serial_log_event(SLOG_PASS_END);
+#ifdef DRAMDIAG_INJECT_ERRORS
+            reports_inject_errors();
+#endif
         }
         pass_num++;
         if (dummy_run && pass_num == NUM_PASS_TYPES) {
@@ -845,6 +849,7 @@ void main(void)
         start_pass = true;
         if (!dummy_run) {
             display_pass_count(pass_num);
+            autosave_results_to_usb();
             if (error_count == 0) {
                 display_status("Pass   ");
                 display_big_status(true);

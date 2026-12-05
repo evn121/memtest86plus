@@ -70,6 +70,7 @@
 // the upper half of a default-promoted 32-bit vararg register is undefined.
 
 static char *buf_end;
+static char run_filename[12];
 
 static char *buf_append_char(char *pos, char c)
 {
@@ -189,7 +190,7 @@ static int test_desc_text(int n, const char **text)
     return len;
 }
 
-static int format_results(char *buf, int bufsize, const char *events_name, const char *pages_name)
+static int format_results(char *buf, int bufsize, const char *events_name, const char *pages_name, const char *cells_name, bool automatic)
 {
     buf_end = buf + bufsize - 1;
     char *pos = buf;
@@ -204,6 +205,20 @@ static int format_results(char *buf, int bufsize, const char *events_name, const
                          now.year, now.month, now.day, now.hour, now.min, now.sec);
         pos = buf_printf(pos, "\r\n");
     }
+
+    pos = buf_printf(pos, "Run Settings:\r\n");
+    pos = buf_printf(pos, "  Address range (bytes, upper exclusive): 0x%x000 - 0x%x000\r\n",
+                     pm_limit_lower, pm_limit_upper);
+    pos = buf_printf(pos, "  Full range: %s\r\n",
+                     pm_limit_lower == 0 && pm_limit_upper == pm_map[pm_map_size - 1].end ? "yes" : "no");
+    pos = buf_printf(pos, "  Enabled tests:");
+    for (int i = 0; i < NUM_TEST_PATTERNS; i++) {
+        if (test_list[i].enabled) pos = buf_printf(pos, " %i", i);
+    }
+    pos = buf_printf(pos, "\r\n  CPU sequencing mode: %s\r\n",
+                     cpu_mode == PAR ? "parallel" : cpu_mode == SEQ ? "sequential" : "single CPU");
+    pos = buf_printf(pos, "  Passes completed: %i\r\n  Save: %s\r\n\r\n",
+                     pass_num, automatic ? "automatic" : "manual");
 
     // System info.
     if (cpu_model) {
@@ -373,6 +388,8 @@ static int format_results(char *buf, int bufsize, const char *events_name, const
     pos = buf_printf(pos, "Bad Pages Recorded: %i (limit %i)\r\n", error_page_count, ERROR_PAGE_MAX);
     pos = buf_printf(pos, "Bad Page Hits Dropped: %u\r\n", error_page_hits_dropped);
     pos = buf_printf(pos, "Bad Pages File: %s\r\n", pages_name);
+    pos = buf_printf(pos, "Cells Recorded: %i (limit %i)\r\nCell limit reached: %s\r\nCells File: %s\r\n",
+                     direct_signature_count, SIGNATURE_LIMIT, signature_limit_reached ? "yes" : "no", cells_name);
     int recurring_pages = 0;
     for (int i = 0; i < ERROR_PAGE_SLOTS; i++) {
         const error_page_t *entry = &error_pages[i];
@@ -493,15 +510,39 @@ static int slog_pct(int ticks, int total)
     return pct > 100 ? 100 : pct;
 }
 
+static int format_cells(char *buf, int bufsize)
+{
+    buf_end = buf + bufsize - 1;
+    char *pos = buf_printf(buf, "address,bit,expected,hits,first_pass,last_pass,first_test,test_mask\r\n");
+    for (int i = 0; i < direct_signature_count; i++) {
+        const error_signature_t *entry = &direct_signatures[i];
+        int bit = 0;
+        while (!(entry->mask >> bit & 1)) bit++;
+        pos = buf_printf(pos, "0x%x%03x,%i,%i,%u,%i,%i,%i,0x%x\r\n",
+                         (uintptr_t)(entry->address >> PAGE_SHIFT), (uintptr_t)(entry->address & (PAGE_SIZE - 1)),
+                         bit, entry->expected_one, (uintptr_t)entry->hits,
+                         entry->first_pass, entry->last_pass, entry->first_test, (uintptr_t)entry->test_mask);
+    }
+    *pos = '\0';
+    return (int)(pos - buf);
+}
+
+static void save_status(bool automatic, const char *message)
+{
+    if (automatic) {
+        display_pinned_message(13, 1, "Autosave: %-52s", message);
+    } else {
+        prints(POP_R+14, POP_LI, message);
+    }
+}
+
 //------------------------------------------------------------------------------
 // Public Functions
 //------------------------------------------------------------------------------
 
-void save_results_to_usb(void)
-{
-    bool reenumerated = false;
-
 #ifdef DRAMDIAG_INJECT_ERRORS
+void reports_inject_errors(void)
+{
     // Overflow the signature table before repeating a tracked failure.
     static testword_t inject_buf[67][PAGE_SIZE / sizeof(testword_t)] __attribute__((aligned(PAGE_SIZE)));
     spd_slot_cache[0].isValid = true;
@@ -512,7 +553,8 @@ void save_results_to_usb(void)
     int saved_test = test_num;
     for (int i = 0; i < ERROR_EVENT_MAX; i++) {
         test_num = 5 + (i & 1);
-        data_error(&inject_buf[i < 65 ? i : 0][0], 0, (testword_t)1 << 8, true);
+        data_error(&inject_buf[i < 65 ? i : 0][0], i == 1 ? (testword_t)1 << 8 : 0,
+                   i == 1 ? 0 : (testword_t)1 << 8, true);
     }
     data_error(&inject_buf[65][0], 0, 1, false);
     test_num = 5;
@@ -520,31 +562,37 @@ void save_results_to_usb(void)
         data_error(&inject_buf[66][i], 0, (testword_t)1 << 8, true);
     }
     test_num = saved_test;
+}
 #endif
+
+static void save_results(bool automatic)
+{
+    bool reenumerated = false;
+    bool saved = false;
 
     // The drive may have been plugged in after boot - scan for it now. This must be
     // done before the heap mark below is recorded, so that anything allocated for a
     // newly found drive is not freed when the save completes.
   restart:
     if (!usb_mass_storage_found) {
-        prints(POP_R+14, POP_LI, "Scanning for USB drive...   ");
+        save_status(automatic, "Scanning for USB drive...   ");
         (void)usb_scan_for_msd();
     }
 
     // Save heap state so we can free everything when done.
     uintptr_t heap_lm_mark = heap_mark(HEAP_TYPE_LM_1);
 
-    prints(POP_R+14, POP_LI, "Searching for USB drive...  ");
+    save_status(automatic, "Searching for USB drive...  ");
 
     // Find a mass storage device.
     usb_msd_t msd;
     if (!find_usb_mass_storage(&msd)) {
-        prints(POP_R+14, POP_LI, "No USB drive found.         ");
-        usleep(2000 * MILLISEC);
+        save_status(automatic, "No USB drive found.         ");
+        if (!automatic) usleep(2000 * MILLISEC);
         goto cleanup;
     }
 
-    prints(POP_R+14, POP_LI, "Initializing USB drive...   ");
+    save_status(automatic, "Initializing USB drive...   ");
 
     if (!msd_init(&msd)) {
         // A port reset + re-enumeration is the last-resort recovery for a wedged drive, so retry once.
@@ -553,46 +601,45 @@ void save_results_to_usb(void)
             usb_forget_msd();
             goto restart;
         }
-        prints(POP_R+14, POP_LI, "USB drive init failed.      ");
-        usleep(2000 * MILLISEC);
+        save_status(automatic, "USB drive init failed.      ");
+        if (!automatic) usleep(2000 * MILLISEC);
         goto cleanup;
     }
 
     // Allocate a sector buffer.
     uintptr_t sec_buf_addr = heap_alloc(HEAP_TYPE_LM_1, msd.block_size, 64);
     if (sec_buf_addr == 0) {
-        prints(POP_R+14, POP_LI, "Memory allocation failed.   ");
-        usleep(2000 * MILLISEC);
+        save_status(automatic, "Memory allocation failed.   ");
+        if (!automatic) usleep(2000 * MILLISEC);
         goto cleanup;
     }
 
-    prints(POP_R+14, POP_LI, "Mounting FAT32 filesystem...");
+    save_status(automatic, "Mounting FAT32 filesystem...");
 
     fat32_fs_t fs;
     if (!fat32_mount(&fs, &msd, (uint8_t *)sec_buf_addr)) {
-        prints(POP_R+14, POP_LI, "No FAT32 filesystem found.  ");
-        usleep(2000 * MILLISEC);
+        save_status(automatic, "No FAT32 filesystem found.  ");
+        if (!automatic) usleep(2000 * MILLISEC);
         goto cleanup;
     }
 
     // Generate filename.
-    char filename[12];
-    if (!fat32_next_filename(&fs, filename)) {
-        prints(POP_R+14, POP_LI, "All filename slots full.    ");
-        usleep(2000 * MILLISEC);
+    if (!run_filename[0] && !fat32_next_filename(&fs, run_filename)) {
+        save_status(automatic, "All filename slots full.    ");
+        if (!automatic) usleep(2000 * MILLISEC);
         goto cleanup;
     }
 
     // Format results into a buffer.
     uintptr_t res_buf_addr = heap_alloc(HEAP_TYPE_LM_1, RESULTS_BUF_SIZE, 64);
     if (res_buf_addr == 0) {
-        prints(POP_R+14, POP_LI, "Memory allocation failed.   ");
-        usleep(2000 * MILLISEC);
+        save_status(automatic, "Memory allocation failed.   ");
+        if (!automatic) usleep(2000 * MILLISEC);
         goto cleanup;
     }
 
     char display_name[16];
-    memcpy(display_name, filename, 8);
+    memcpy(display_name, run_filename, 8);
     display_name[8] = '.';
     display_name[9] = 'T';
     display_name[10] = 'X';
@@ -604,7 +651,7 @@ void save_results_to_usb(void)
     memcpy(events_display_name + 9, "CSV", 4);
 
     char events_filename[12];
-    memcpy(events_filename, filename, 8);
+    memcpy(events_filename, run_filename, 8);
     memcpy(events_filename + 8, "CSV", 4);
 
     char pages_display_name[13];
@@ -612,21 +659,28 @@ void save_results_to_usb(void)
     memcpy(pages_display_name + 9, "PGS", 4);
 
     char pages_filename[12];
-    memcpy(pages_filename, filename, 8);
+    memcpy(pages_filename, run_filename, 8);
     memcpy(pages_filename + 8, "PGS", 4);
 
+    char cells_display_name[13];
+    memcpy(cells_display_name, display_name, 9);
+    memcpy(cells_display_name + 9, "CEL", 4);
+    char cells_filename[12];
+    memcpy(cells_filename, run_filename, 8);
+    memcpy(cells_filename + 8, "CEL", 4);
+
     char run_id[9];
-    memcpy(run_id, filename, 8);
+    memcpy(run_id, run_filename, 8);
     run_id[8] = '\0';
 
     char *results_buf = (char *)res_buf_addr;
-    int results_len = format_results(results_buf, RESULTS_BUF_SIZE, events_display_name, pages_display_name);
+    int results_len = format_results(results_buf, RESULTS_BUF_SIZE, events_display_name, pages_display_name, cells_display_name, automatic);
 
-    printf(POP_R+14, POP_LI, "Writing %s...        ", display_name);
+    save_status(automatic, "Writing report files...     ");
 
-    if (!fat32_write_file(&fs, filename, results_buf, results_len)) {
-        prints(POP_R+14, POP_LI, "Write failed!               ");
-        usleep(2000 * MILLISEC);
+    if (!fat32_write_file(&fs, run_filename, results_buf, results_len)) {
+        save_status(automatic, "Write failed!               ");
+        if (!automatic) usleep(2000 * MILLISEC);
         goto cleanup;
     }
 
@@ -634,30 +688,56 @@ void save_results_to_usb(void)
     static char export_buf[EVENTS_BUF_SIZE];
     int events_len = format_events(export_buf, sizeof(export_buf), run_id);
 
-    printf(POP_R+14, POP_LI, "Writing %s...        ", events_display_name);
+    save_status(automatic, "Writing report files...     ");
 
     if (!fat32_write_file(&fs, events_filename, export_buf, events_len)) {
-        prints(POP_R+14, POP_LI, "Write failed!               ");
-        usleep(2000 * MILLISEC);
+        save_status(automatic, "Write failed!               ");
+        if (!automatic) usleep(2000 * MILLISEC);
         goto cleanup;
     }
 
     int pages_len = format_error_pages(export_buf, sizeof(export_buf));
-    printf(POP_R+14, POP_LI, "Writing %s...        ", pages_display_name);
+    save_status(automatic, "Writing report files...     ");
     if (!fat32_write_file(&fs, pages_filename, export_buf, pages_len)) {
-        prints(POP_R+14, POP_LI, "Bad pages write failed!     ");
-        usleep(2000 * MILLISEC);
+        save_status(automatic, "Bad pages write failed!     ");
+        if (!automatic) usleep(2000 * MILLISEC);
         goto cleanup;
     }
 
-    printf(POP_R+14, POP_C + (POP_W - 31) / 2, "Saved %s successfully.", display_name);
-    usleep(2000 * MILLISEC);
+    int cells_len = format_cells(export_buf, sizeof(export_buf));
+    if (!fat32_write_file(&fs, cells_filename, export_buf, cells_len)) {
+        save_status(automatic, "Cells write failed!         ");
+        goto cleanup;
+    }
+    saved = true;
+    if (!automatic) {
+        printf(POP_R+14, POP_C + (POP_W - 31) / 2, "Saved %s successfully.", display_name);
+    }
+    if (!automatic) usleep(2000 * MILLISEC);
 
 cleanup:
     // Re-arm keyboard interrupt TRBs that may have been consumed
     // by the bulk transfer event handling.
     usb_rearm_keyboards();
     heap_rewind(HEAP_TYPE_LM_1, heap_lm_mark);
+    if (automatic && saved) {
+        display_pinned_message(13, 1, "Autosave: %s pass %i saved                   ", run_filename, pass_num);
+    }
+}
+
+void reports_reset(void)
+{
+    run_filename[0] = '\0';
+}
+
+void save_results_to_usb(void)
+{
+    save_results(false);
+}
+
+void autosave_results_to_usb(void)
+{
+    if (usb_mass_storage_found && (error_count || error_count_cecc)) save_results(true);
 }
 
 void serial_log_start(void)

@@ -19,6 +19,11 @@
  * Displays status messages in the popup area during the operation.
  */
 void save_results_to_usb(void);
+void autosave_results_to_usb(void);
+void reports_reset(void);
+#ifdef DRAMDIAG_INJECT_ERRORS
+void reports_inject_errors(void);
+#endif
 
 /**
  * Emits the serial log start banner. All serial log functions are no-ops
