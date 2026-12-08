@@ -230,7 +230,7 @@ static char *format_matisse_ppr_snapshot(char *pos)
         return buf_printf(pos, "PPR register snapshot: AMD PCI functions unavailable\r\n");
     }
 
-    pos = buf_printf(pos, "\r\nPPR register snapshot v1 (Matisse, CPUID 0x%08x)\r\n",
+    pos = buf_printf(pos, "\r\nPPR register snapshot v2 (Matisse, CPUID 0x%08x)\r\n",
                      (uintptr_t)cpuid_info.version.raw[0]);
     pos = buf_printf(pos, "PPR DIMM inventory: SMBIOS %i, SPD %i\r\n", dmi_num_memory_devices, spd_count);
     if (dimm && !strncmp(dimm->type, "DDR4", sizeof("DDR4"))) {
@@ -239,18 +239,20 @@ static char *format_matisse_ppr_snapshot(char *pos)
                          dimm->hasBadCRC ? "bad CRC" : "CRC valid");
     }
 
-    static const uint16_t umc_offsets[] = {
-        0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c,
-        0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x80, 0x84,
-        0xe8, 0xec, 0x100, 0x104, 0x14c, 0xdf4,
-    };
+    // Dump the whole UMC address-map window (base/mask, AddrCfg, AddrSel, column/rank
+    // selects, hashes) rather than guessing which offsets row decoding needs.
     uint32_t saved_smn = pci_config_read32(0, 0, 0, 0x60);
     for (unsigned channel = 0; channel < 2; channel++) {
-        for (unsigned i = 0; i < sizeof(umc_offsets) / sizeof(umc_offsets[0]); i++) {
-            uint32_t address = 0x50000 + (channel << 20) + umc_offsets[i];
-            pos = buf_printf(pos, "SMN 0x%08x = 0x%08x\r\n",
-                             (uintptr_t)address, (uintptr_t)amd_smn_read(address));
+        uint32_t base = 0x50000 + (channel << 20);
+        for (unsigned row = 0; row < 0x200; row += 0x20) {
+            pos = buf_printf(pos, "SMN 0x%08x:", (uintptr_t)(base + row));
+            for (unsigned reg = row; reg < row + 0x20; reg += 4) {
+                pos = buf_printf(pos, " %08x", (uintptr_t)amd_smn_read(base + reg));
+            }
+            pos = buf_printf(pos, "\r\n");
         }
+        pos = buf_printf(pos, "SMN 0x%08x = 0x%08x\r\n",
+                         (uintptr_t)(base + 0xdf4), (uintptr_t)amd_smn_read(base + 0xdf4));
     }
     pci_config_write32(0, 0, 0, 0x60, saved_smn);
 

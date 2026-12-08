@@ -529,11 +529,15 @@ const char *error_fault_pattern(void)
     if (lanes > 1) {
         return "errors on multiple byte lanes";
     }
+    // A weak-cell fault spreads its hits over several fixed cells, so count them together.
+    uint64_t recurring_hits = 0;
     for (int i = 0; i < direct_signature_count; i++) {
-        const error_signature_t *entry = &direct_signatures[i];
-        if (entry->hits > direct_error_hits / 2 && entry->repeated_across_tests_or_passes) {
-            return "fixed address/bit; array fault possible";
+        if (direct_signatures[i].repeated_across_tests_or_passes) {
+            recurring_hits += direct_signatures[i].hits;
         }
+    }
+    if (recurring_hits > direct_error_hits / 2) {
+        return "fixed address/bit; array fault possible";
     }
     if (signature_limit_reached) {
         return "incomplete pattern capture";
