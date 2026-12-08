@@ -40,6 +40,7 @@ typedef struct spd_infos {
     bool        hasTempSensor;
     bool        hasBadCRC;
     bool        is_ddr4_1rx8_udimm;
+    uint8_t     ddr4_ppr;
     uint8_t     fab_year;
     uint8_t     fab_week;
     uint16_t    tCL;

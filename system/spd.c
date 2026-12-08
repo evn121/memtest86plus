@@ -350,6 +350,7 @@ static void parse_spd_ddr5(spd_info *spdi, uint8_t slot_idx)
 static void parse_spd_ddr4(spd_info *spdi, uint8_t slot_idx)
 {
     set_spd_type(spdi, "DDR4");
+    spdi->ddr4_ppr = get_spd(slot_idx, 9);
 
     spdi->is_ddr4_1rx8_udimm = (get_spd(slot_idx, 3) & 0x0F) == 2
                            && !(get_spd(slot_idx, 6) & 0x80)

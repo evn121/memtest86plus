@@ -17,6 +17,11 @@
 #include "usbmsd.h"
 #include "fat32.h"
 
+#if defined(__x86_64__)
+#include "cpuid.h"
+#include "pci.h"
+#endif
+
 #include "config.h"
 
 #include "display.h"
@@ -189,6 +194,85 @@ static int test_desc_text(int n, const char **text)
     *text = start;
     return len;
 }
+
+#if defined(__x86_64__)
+static uint32_t read_matisse_df(unsigned function, unsigned reg, int instance)
+{
+    // DF3 FICAA/FICAD. A negative instance selects a broadcast read.
+    uint32_t selector = (function << 11) | reg;
+    if (instance >= 0) {
+        selector |= ((uint32_t)instance << 16) | 1;
+    }
+    pci_config_write32(0, 0x18, 4, 0x5c, selector);
+    return pci_config_read32(0, 0x18, 4, 0x98);
+}
+
+static char *format_matisse_ppr_snapshot(char *pos)
+{
+    if (strncmp(cpuid_info.vendor_id.str, "AuthenticAMD", sizeof("AuthenticAMD")) ||
+        cpuid_info.version.raw[0] != 0x00870f10 || (cpuid_info.flags.raw[1] >> 31)) {
+        return pos;
+    }
+
+    int spd_count = 0;
+    const spd_info *dimm = NULL;
+    for (int i = 0; i < MAX_SPD_SLOT; i++) {
+        if (spd_slot_cache[i].isValid) {
+            spd_count++;
+            dimm = &spd_slot_cache[i];
+        }
+    }
+    if (dmi_num_memory_devices != 1 || spd_count > 1) {
+        return buf_printf(pos, "PPR register snapshot: one DIMM required (SMBIOS %i, SPD %i)\r\n",
+                          dmi_num_memory_devices, spd_count);
+    }
+    if (pci_config_read16(0, 0, 0, 0) != 0x1022 || pci_config_read16(0, 0x18, 4, 0) != 0x1022) {
+        return buf_printf(pos, "PPR register snapshot: AMD PCI functions unavailable\r\n");
+    }
+
+    pos = buf_printf(pos, "\r\nPPR register snapshot v1 (Matisse, CPUID 0x%08x)\r\n",
+                     (uintptr_t)cpuid_info.version.raw[0]);
+    pos = buf_printf(pos, "PPR DIMM inventory: SMBIOS %i, SPD %i\r\n", dmi_num_memory_devices, spd_count);
+    if (dimm && !strncmp(dimm->type, "DDR4", sizeof("DDR4"))) {
+        pos = buf_printf(pos, "PPR DDR4 SPD slot %i byte 9: 0x%02x (%s)\r\n", dimm->slot_num,
+                         (uintptr_t)dimm->ddr4_ppr, !enable_spd_crc ? "CRC unchecked" :
+                         dimm->hasBadCRC ? "bad CRC" : "CRC valid");
+    }
+
+    static const uint16_t umc_offsets[] = {
+        0x00, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x18, 0x1c,
+        0x20, 0x24, 0x28, 0x2c, 0x30, 0x34, 0x80, 0x84,
+        0xe8, 0xec, 0x100, 0x104, 0x14c, 0xdf4,
+    };
+    uint32_t saved_smn = pci_config_read32(0, 0, 0, 0x60);
+    for (unsigned channel = 0; channel < 2; channel++) {
+        for (unsigned i = 0; i < sizeof(umc_offsets) / sizeof(umc_offsets[0]); i++) {
+            uint32_t address = 0x50000 + (channel << 20) + umc_offsets[i];
+            pos = buf_printf(pos, "SMN 0x%08x = 0x%08x\r\n",
+                             (uintptr_t)address, (uintptr_t)amd_smn_read(address));
+        }
+    }
+    pci_config_write32(0, 0, 0, 0x60, saved_smn);
+
+    uint32_t saved_df = pci_config_read32(0, 0x18, 4, 0x5c);
+    pos = buf_printf(pos, "DF broadcast F0 0x104 = 0x%08x\r\n", (uintptr_t)read_matisse_df(0, 0x104, -1));
+    pos = buf_printf(pos, "DF broadcast F0 0x3f8 = 0x%08x\r\n", (uintptr_t)read_matisse_df(0, 0x3f8, -1));
+    for (int instance = 0; instance < 2; instance++) {
+        static const uint16_t map_offsets[] = { 0x110, 0x114, 0x118, 0x11c, 0x1b4 };
+        for (unsigned i = 0; i < sizeof(map_offsets) / sizeof(map_offsets[0]); i++) {
+            unsigned reg = map_offsets[i];
+            pos = buf_printf(pos, "DF instance %i F0 0x%03x = 0x%08x\r\n", instance,
+                             (uintptr_t)reg, (uintptr_t)read_matisse_df(0, reg, instance));
+        }
+        pos = buf_printf(pos, "DF instance %i F1 0x20c = 0x%08x\r\n", instance,
+                         (uintptr_t)read_matisse_df(1, 0x20c, instance));
+    }
+    pos = buf_printf(pos, "DF broadcast F1 0x208 = 0x%08x\r\n", (uintptr_t)read_matisse_df(1, 0x208, -1));
+    pos = buf_printf(pos, "DF broadcast F1 0x20c = 0x%08x\r\n", (uintptr_t)read_matisse_df(1, 0x20c, -1));
+    pci_config_write32(0, 0x18, 4, 0x5c, saved_df);
+    return buf_printf(pos, "End PPR register snapshot\r\n");
+}
+#endif
 
 static int format_results(char *buf, int bufsize, const char *events_name, const char *pages_name, const char *cells_name, bool automatic)
 {
@@ -405,6 +489,9 @@ static int format_results(char *buf, int bufsize, const char *events_name, const
     pos = buf_printf(pos, "Likely affected chips: %s%s\r\n", chips,
                      chips == chip_label ? " (layout assumed)" : "");
     pos = buf_printf(pos, "Fault pattern: %s\r\n", error_fault_pattern());
+#if defined(__x86_64__)
+    pos = format_matisse_ppr_snapshot(pos);
+#endif
 
     // Null-terminate.
     if (pos >= buf_end) pos = buf_end;
